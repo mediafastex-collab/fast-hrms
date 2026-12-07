@@ -88,6 +88,7 @@ async function route(context: Context) {
   if (method === "POST" && path.match(/^\/payroll\/\d+\/undo-pay-in-full$/)) return undoPayInFull(db, user, Number(path.split("/")[2]));
   if (method === "PUT" && path.startsWith("/payroll/")) return updateSalary(db, user, Number(path.split("/").pop()), await readBody(context.request));
   if (method === "POST" && path === "/holidays") return saveHoliday(db, user, await readBody(context.request));
+  if (method === "PUT" && path.match(/^\/holidays\/\d+$/)) return updateHoliday(db, user, Number(path.split("/").pop()), await readBody(context.request));
   if (method === "DELETE" && path.startsWith("/holidays/")) return deleteHoliday(db, user, Number(path.split("/").pop()));
   if (method === "PUT" && path === "/settings") return saveSettings(db, user, await readBody(context.request));
   if (method === "GET" && path === "/audit-logs") return auditLogs(db);
@@ -1050,6 +1051,18 @@ async function saveHoliday(db: D1Database, actor: AppUser, body: Record<string, 
      ON CONFLICT(holiday_date) DO UPDATE SET name = excluded.name, description = excluded.description`,
   ).bind(name, holidayDate, text(body.description)).run();
   await audit(db, actor, "Holiday saved", "holidays", result.meta.last_row_id, name);
+  return json({ ok: true });
+}
+
+async function updateHoliday(db: D1Database, actor: AppUser, id: number, body: Record<string, unknown>) {
+  const name = text(body.name);
+  const holidayDate = text(body.holiday_date);
+  if (!name || !/^\d{4}-\d{2}-\d{2}$/.test(holidayDate)) return json({ error: "Holiday name and date are required" }, 400);
+  const clash = await db.prepare("SELECT name FROM holidays WHERE holiday_date = ? AND id != ?").bind(holidayDate, id).first<{ name: string }>();
+  if (clash) return json({ error: `${holidayDate} is already ${clash.name}` }, 400);
+  await db.prepare("UPDATE holidays SET name = ?, holiday_date = ?, description = ? WHERE id = ?")
+    .bind(name, holidayDate, text(body.description) || null, id).run();
+  await audit(db, actor, "Holiday edited", "holidays", id, `${holidayDate} ${name}`);
   return json({ ok: true });
 }
 

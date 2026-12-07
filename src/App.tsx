@@ -2749,60 +2749,120 @@ function Payroll({ isAdmin }: { isAdmin: boolean }) {
   );
 }
 
+// Company holidays by year. Every holiday is a paid day off for everyone.
 function Holidays({ isAdmin }: { isAdmin: boolean }) {
   const [rows, setRows] = useState<Holiday[]>([]);
+  const [year, setYear] = useState(new Date().getFullYear());
+  const [form, setForm] = useState({ name: "", holiday_date: "", description: "" });
+  const [editing, setEditing] = useState<Holiday | null>(null);
   const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
 
   async function load() {
     const data = await api<{ holidays: Holiday[] }>("/holidays");
     setRows(data.holidays);
   }
+  useEffect(() => { load().catch((err) => setMessage(err.message)); }, []);
 
-  useEffect(() => {
-    load().catch((err) => setMessage(err.message));
-  }, []);
+  const years = [...new Set([new Date().getFullYear(), new Date().getFullYear() + 1, ...rows.map((r) => Number(r.holiday_date.slice(0, 4)))])].sort();
+  const shown = rows.filter((r) => r.holiday_date.startsWith(String(year))).sort((a, b) => a.holiday_date.localeCompare(b.holiday_date));
 
-  async function save(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setMessage("");
-    const form = event.currentTarget;
-    const body = Object.fromEntries(new FormData(form).entries());
+  async function add(e: FormEvent) {
+    e.preventDefault();
+    setMessage(""); setBusy(true);
     try {
-      await api("/holidays", { method: "POST", body: JSON.stringify(body) });
-      form.reset();
+      await api("/holidays", { method: "POST", body: JSON.stringify(form) });
+      setYear(Number(form.holiday_date.slice(0, 4)) || year);
+      setForm({ name: "", holiday_date: "", description: "" });
       await load();
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : "Unable to save holiday");
+      setMessage(err instanceof Error ? err.message : "Could not add");
     }
+    setBusy(false);
   }
 
-  async function remove(id: number) {
-    if (!window.confirm("Delete this holiday?")) return;
-    await api(`/holidays/${id}`, { method: "DELETE" });
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (!editing) return;
+    setMessage(""); setBusy(true);
+    try {
+      await api(`/holidays/${editing.id}`, { method: "PUT", body: JSON.stringify(editing) });
+      setEditing(null);
+      await load();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Could not save");
+    }
+    setBusy(false);
+  }
+
+  async function remove(h: Holiday) {
+    if (!window.confirm(`Delete ${h.name} (${prettyDate(h.holiday_date)})? That day will become a normal working day.`)) return;
+    await api(`/holidays/${h.id}`, { method: "DELETE" });
     await load();
   }
 
   return (
     <section className="space-y-4">
-      {message ? <div className="rounded-md bg-amber-50 px-3 py-2 text-sm font-semibold text-amber-700">{message}</div> : null}
+      {message ? <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-700">{message}</div> : null}
+
       {isAdmin ? (
-        <form onSubmit={save} className="card grid gap-3 p-4 md:grid-cols-[1fr_auto_1fr_auto] md:items-end">
-          <Field label="Holiday name"><input required name="name" className="input" placeholder="Holiday name" /></Field>
-          <Field label="Date"><input required name="holiday_date" className="input" type="date" defaultValue={today} /></Field>
-          <Field label="Description"><input name="description" className="input" placeholder="Optional note" /></Field>
-          <button className="btn btn-primary self-end"><Plus size={17} />Add</button>
+        <form onSubmit={add} className="card grid gap-3 p-4 md:grid-cols-[1fr_auto_1fr_auto] md:items-end">
+          <Field label="Holiday name"><input required className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Janmashtami" /></Field>
+          <Field label="Date"><input required className="input" type="date" value={form.holiday_date} onChange={(e) => setForm({ ...form, holiday_date: e.target.value })} /></Field>
+          <Field label="Note (optional)"><input className="input" value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></Field>
+          <button className="btn btn-primary" disabled={busy}><Plus size={16} />Add</button>
         </form>
       ) : null}
-      <DataTable
-        title="Holidays"
-        rows={[...rows].sort((a, b) => b.holiday_date.localeCompare(a.holiday_date))}
-        columns={[
-          ["Holiday", (row) => <span className="font-semibold text-ink">{row.name}</span>],
-          ["Date", (row) => row.holiday_date],
-          ["Description", (row) => row.description || "-"],
-          ["Action", (row) => isAdmin ? <button className="btn btn-soft" onClick={() => remove(row.id)}>Delete</button> : "-"],
-        ]}
-      />
+
+      <div className="flex gap-1">
+        {years.map((y) => (
+          <button key={y} type="button" onClick={() => setYear(y)}
+            className={classNames("rounded-full px-3 py-1 text-xs font-semibold transition",
+              y === year ? "bg-ink text-[var(--paper)]" : "bg-sunk text-ink-3 hover:text-ink")}>
+            {y}
+          </button>
+        ))}
+      </div>
+
+      <div className="card divide-y divide-line">
+        {shown.map((h) => {
+          const date = new Date(`${h.holiday_date}T00:00:00`);
+          return (
+            <div key={h.id} className="flex items-center gap-4 px-5 py-3">
+              <div className="w-14 shrink-0 text-center">
+                <p className="stat text-[22px] leading-none text-ink">{date.getDate()}</p>
+                <p className="text-[10.5px] font-semibold uppercase tracking-[0.1em] text-ink-3">{date.toLocaleDateString("en-IN", { month: "short" })}</p>
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[14px] font-semibold text-ink">{h.name}</p>
+                <p className="truncate text-[12px] text-ink-3">{date.toLocaleDateString("en-IN", { weekday: "long" })}{h.description ? ` · ${h.description}` : ""}</p>
+              </div>
+              {isAdmin ? (
+                <>
+                  <button type="button" className="btn btn-ghost shrink-0 px-2.5 py-1.5 text-xs" onClick={() => setEditing({ ...h, description: h.description ?? "" })}><Pencil size={13} />Edit</button>
+                  <button type="button" aria-label={`Delete ${h.name}`} className="btn btn-ghost shrink-0 px-2 py-1.5 text-xs text-rose-600" onClick={() => remove(h)}><Trash2 size={13} /></button>
+                </>
+              ) : null}
+            </div>
+          );
+        })}
+        {!shown.length ? <p className="px-5 py-8 text-center text-[13px] text-ink-3">No holidays added for {year}.</p> : null}
+      </div>
+
+      {editing ? (
+        <div className="modal-scrim items-center justify-center p-4">
+          <form onSubmit={save} className="card w-full max-w-md space-y-4 p-6">
+            <h3 className="text-xl text-ink">Edit holiday</h3>
+            <Field label="Holiday name"><input required autoFocus className="input" value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} /></Field>
+            <Field label="Date"><input required className="input" type="date" value={editing.holiday_date} onChange={(e) => setEditing({ ...editing, holiday_date: e.target.value })} /></Field>
+            <Field label="Note (optional)"><input className="input" value={editing.description ?? ""} onChange={(e) => setEditing({ ...editing, description: e.target.value })} /></Field>
+            <div className="flex justify-end gap-3">
+              <button type="button" className="btn btn-soft" onClick={() => setEditing(null)}>Cancel</button>
+              <button className="btn btn-primary" disabled={busy}>{busy ? "Saving…" : "Save"}</button>
+            </div>
+          </form>
+        </div>
+      ) : null}
     </section>
   );
 }

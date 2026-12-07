@@ -50,6 +50,7 @@ async function route(context: Context) {
   if (method === "POST" && path === "/attendance/break-end") return endBreak(db, user);
   if (method === "GET" && path === "/leaves") return leaveList(db, user, url);
   if (method === "POST" && path === "/leaves") return applyLeave(db, user, await readBody(context.request));
+  if (method === "DELETE" && path.match(/^\/leaves\/\d+$/)) return withdrawLeave(db, user, Number(path.split("/").pop()));
   if (method === "GET" && path === "/payroll") return payrollList(db, user, url);
   if (method === "GET" && path.startsWith("/salary-slips/")) return salarySlip(db, user, Number(path.split("/").pop()));
   if (method === "GET" && path === "/advances") return advanceList(db, user, url);
@@ -623,18 +624,74 @@ async function leaveList(db: D1Database, user: AppUser, url: URL) {
        FROM leave_types lt ORDER BY lt.name`,
     ).bind(user.employeeId, year).all()).results;
   }
-  return json({ leaves: leaves.results, leaveTypes, employees, balances });
+  const withDays = (leaves.results as Array<Record<string, unknown>>).map((r) => ({ ...r, day_list: leaveDaysOf(r) }));
+  return json({ leaves: withDays, leaveTypes, employees, balances });
+}
+
+type LeaveDay = { day: string; portion: "full" | "half" };
+
+// The days a request covers. New requests list each day with full or half;
+// older ones are a plain range of full days.
+function leaveDaysOf(row: { start_date?: unknown; end_date?: unknown; day_breakdown?: unknown }): LeaveDay[] {
+  try {
+    const parsed = JSON.parse(String(row.day_breakdown ?? "")) as LeaveDay[];
+    if (Array.isArray(parsed) && parsed.length) return parsed;
+  } catch { /* legacy range */ }
+  const out: LeaveDay[] = [];
+  for (let d = String(row.start_date); d <= String(row.end_date); d = addDaysYmd(d, 1)) out.push({ day: d, portion: "full" });
+  return out;
 }
 
 async function applyLeave(db: D1Database, user: AppUser, body: Record<string, unknown>) {
   const employee = await employeeForUser(db, user);
-  const days = inclusiveDays(text(body.start_date), text(body.end_date));
-  if (days < 1) return json({ error: "End date must be after start date" }, 400);
-  const result = await db.prepare("INSERT INTO leave_requests (employee_id, leave_type_id, start_date, end_date, days, reason) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(employee.id, number(body.leave_type_id), text(body.start_date), text(body.end_date), days, text(body.reason)).run();
+  // Either a list of days, each full or half, or (older clients) a range.
+  let picked: LeaveDay[] = Array.isArray(body.days)
+    ? (body.days as Array<Record<string, unknown>>).map((d) => ({ day: text(d.day), portion: text(d.portion) === "half" ? "half" as const : "full" as const }))
+    : leaveDaysOf({ start_date: text(body.start_date), end_date: text(body.end_date) });
+  picked = picked.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d.day));
+  const unique = new Map(picked.map((d) => [d.day, d]));
+  picked = [...unique.values()].sort((a, b) => a.day.localeCompare(b.day));
+  if (!picked.length) return json({ error: "Pick at least one day" }, 400);
+
+  // Sundays and holidays are already off.
+  const holidays = new Set((await db.prepare("SELECT holiday_date FROM holidays WHERE holiday_date BETWEEN ? AND ?")
+    .bind(picked[0].day, picked[picked.length - 1].day).all<{ holiday_date: string }>()).results.map((h) => h.holiday_date));
+  const offDay = picked.find((d) => new Date(`${d.day}T00:00:00Z`).getUTCDay() === 0 || holidays.has(d.day));
+  if (offDay) return json({ error: `${offDay.day} is already a day off (Sunday or holiday). Remove it.` }, 400);
+
+  // No day twice across requests that are still standing.
+  const existing = await db.prepare(
+    "SELECT start_date, end_date, day_breakdown FROM leave_requests WHERE employee_id = ? AND status != 'Rejected' AND end_date >= ? AND start_date <= ?",
+  ).bind(employee.id, picked[0].day, picked[picked.length - 1].day).all<Record<string, unknown>>();
+  const taken = new Set(existing.results.flatMap((r) => leaveDaysOf(r).map((d) => d.day)));
+  const clash = picked.find((d) => taken.has(d.day));
+  if (clash) return json({ error: `You already asked for leave on ${clash.day}.` }, 400);
+
+  const days = picked.reduce((n, d) => n + (d.portion === "half" ? 0.5 : 1), 0);
+  const start = picked[0].day, end = picked[picked.length - 1].day;
+  const result = await db.prepare(
+    "INSERT INTO leave_requests (employee_id, leave_type_id, start_date, end_date, days, reason, day_breakdown) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).bind(employee.id, number(body.leave_type_id), start, end, days, text(body.reason), JSON.stringify(picked)).run();
   await notify(db, user.id, "Leave applied", "Your leave request was submitted.");
-  await notifyAdmins(db, "Leave request", `${displayNameOf(user)} asked for ${days} day${days === 1 ? "" : "s"} of leave from ${text(body.start_date)}.`);
+  await notifyAdmins(db, "Leave request", `${displayNameOf(user)} asked for ${days} day${days === 1 ? "" : "s"} of leave from ${start}.`);
   return json({ ok: true, id: result.meta.last_row_id });
+}
+
+// An employee takes back their own request: any time while it is pending, or
+// after approval as long as none of it has started.
+async function withdrawLeave(db: D1Database, user: AppUser, id: number) {
+  const row = await db.prepare("SELECT * FROM leave_requests WHERE id = ?").bind(id).first<Record<string, unknown>>();
+  if (!row) return json({ error: "Leave request not found" }, 404);
+  if (user.role !== "Superadmin" && Number(row.employee_id) !== user.employeeId) return json({ error: "Not allowed" }, 403);
+  if (row.status === "Rejected") return json({ error: "This request was already rejected." }, 400);
+  if (row.status === "Approved" && String(row.start_date) <= dateOnly()) {
+    return json({ error: "This leave has already started, so it can't be withdrawn. Ask your admin." }, 400);
+  }
+  await db.prepare("DELETE FROM leave_requests WHERE id = ?").bind(id).run();
+  const who = await db.prepare("SELECT full_name FROM employees WHERE id = ?").bind(row.employee_id).first<{ full_name: string }>();
+  await notifyAdmins(db, "Leave withdrawn", `${who?.full_name ?? "An employee"} withdrew their ${row.status === "Approved" ? "approved" : "pending"} leave from ${row.start_date}.`);
+  await audit(db, user, "Leave withdrawn", "leave_requests", id, `${row.start_date} → ${row.end_date}`);
+  return json({ ok: true });
 }
 
 async function decideLeave(db: D1Database, actor: AppUser, id: number, body: Record<string, unknown>) {
@@ -1385,10 +1442,10 @@ async function monthDayBreakdown(db: D1Database, employee: Record<string, unknow
     db.prepare("SELECT * FROM attendance WHERE employee_id = ? AND attendance_date BETWEEN ? AND ?").bind(employeeId, first, last).all<Record<string, unknown>>(),
     db.prepare("SELECT holiday_date, name FROM holidays WHERE holiday_date BETWEEN ? AND ?").bind(first, last).all<{ holiday_date: string; name: string }>(),
     db.prepare(
-      `SELECT lr.start_date, lr.end_date, lt.is_paid, lt.name
+      `SELECT lr.start_date, lr.end_date, lr.day_breakdown, lt.is_paid, lt.name
        FROM leave_requests lr JOIN leave_types lt ON lt.id = lr.leave_type_id
        WHERE lr.employee_id = ? AND lr.status = 'Approved' AND lr.end_date >= ? AND lr.start_date <= ?`,
-    ).bind(employeeId, first, last).all<{ start_date: string; end_date: string; is_paid: number; name: string }>(),
+    ).bind(employeeId, first, last).all<{ start_date: string; end_date: string; day_breakdown: string | null; is_paid: number; name: string }>(),
     db.prepare("SELECT day, day_type, reason FROM attendance_day_overrides WHERE employee_id = ? AND day BETWEEN ? AND ?").bind(employeeId, first, last).all<{ day: string; day_type: string; reason: string }>(),
   ]);
 
@@ -1397,6 +1454,11 @@ async function monthDayBreakdown(db: D1Database, employee: Record<string, unknow
   const holidayByDay = new Map(holidayRows.results.map((h) => [h.holiday_date, h.name]));
   const overrideByDay = new Map(overrideRows.results.map((o) => [o.day, o]));
   const joining = text(employee.joining_date);
+  // Approved leave by day: which type, and whether the whole day or half.
+  const leaveByDay = new Map<string, { is_paid: number; name: string; portion: "full" | "half" }>();
+  for (const l of leaveRows.results) {
+    for (const d of leaveDaysOf(l)) leaveByDay.set(d.day, { is_paid: l.is_paid, name: l.name, portion: d.portion });
+  }
 
   // Every break of the month in one read, rather than one read per day.
   const breakRows = await db.prepare(
@@ -1454,9 +1516,23 @@ async function monthDayBreakdown(db: D1Database, employee: Record<string, unknow
       continue;
     }
     // 4. Approved leave — paid types free, unpaid types cost a full day.
-    const leave = leaveRows.results.find((l) => day >= l.start_date && day <= l.end_date);
-    if (leave) {
+    const leave = leaveByDay.get(day);
+    if (leave && leave.portion === "full") {
       out.push({ ...base, status: leave.is_paid ? "Paid leave" : "Unpaid leave", factor: leave.is_paid ? 0 : 1, note: leave.name });
+      continue;
+    }
+    // Half-day leave: the leave covers one half, and the other half still has
+    // to be worked (the half-day hours). Days not over yet assume it will be.
+    if (leave && leave.portion === "half") {
+      const pending = day > today || (day === today && !att?.check_out);
+      const workedOtherHalf = pending || (!Number(att?.missed_checkout) && hours >= halfHours);
+      const leaveCost = leave.is_paid ? 0 : 0.5;
+      out.push({
+        ...base,
+        status: leave.is_paid ? "Half day leave" : "Half day unpaid leave",
+        factor: leaveCost + (workedOtherHalf ? 0 : 0.5),
+        note: `${leave.name} (half day)${workedOtherHalf ? "" : ` — other half not worked (needs ${halfHours}h)`}`,
+      });
       continue;
     }
     // 5. Checked in but never checked out — counted as leave (unpaid).

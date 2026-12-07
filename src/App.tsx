@@ -125,6 +125,7 @@ type LeaveRequest = {
   status: "Pending" | "Approved" | "Rejected";
   admin_note?: string;
   created_at?: string;
+  day_list?: Array<{ day: string; portion: "full" | "half" }>;
 };
 
 type Salary = {
@@ -2105,8 +2106,19 @@ function prettyDate(ymd: string) {
 
 type LeaveBalance = { id: number; name: string; is_paid: number; yearly_balance: number; used: number };
 
+// "3 Dec (½), 5 Dec, 6 Dec" — every day asked for, halves marked. Long
+// unbroken runs of full days still read as a range.
 function leaveDates(row: LeaveRequest) {
-  return row.start_date === row.end_date ? prettyDate(row.start_date) : `${prettyDate(row.start_date)} → ${prettyDate(row.end_date)}`;
+  const list = row.day_list ?? [];
+  const hasHalf = list.some((d) => d.portion === "half");
+  if (!list.length || (!hasHalf && list.length === Math.round((Date.parse(row.end_date) - Date.parse(row.start_date)) / 86400000) + 1)) {
+    return row.start_date === row.end_date ? prettyDate(row.start_date) : `${prettyDate(row.start_date)} → ${prettyDate(row.end_date)}`;
+  }
+  return list.map((d) => `${prettyDate(d.day)}${d.portion === "half" ? " (½)" : ""}`).join(", ");
+}
+
+function isDayOff(ymd: string, holidays: Set<string>) {
+  return new Date(`${ymd}T00:00:00`).getDay() === 0 || holidays.has(ymd);
 }
 
 function Leave({ isAdmin }: { isAdmin: boolean }) {
@@ -2115,7 +2127,11 @@ function Leave({ isAdmin }: { isAdmin: boolean }) {
   const [balances, setBalances] = useState<LeaveBalance[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [employeeId, setEmployeeId] = useState("");
-  const [form, setForm] = useState({ leave_type_id: "", start_date: today, end_date: today, reason: "" });
+  const [form, setForm] = useState({ leave_type_id: "", reason: "" });
+  // The days asked for, each a full or a half day. Added one at a time or as a range.
+  const [picked, setPicked] = useState<Array<{ day: string; portion: "full" | "half" }>>([]);
+  const [range, setRange] = useState({ from: today, to: today });
+  const [holidays, setHolidays] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
@@ -2130,13 +2146,43 @@ function Leave({ isAdmin }: { isAdmin: boolean }) {
   }
 
   useEffect(() => { load().catch((err) => setMessage(err.message)); }, [employeeId]);
+  useEffect(() => {
+    if (isAdmin) return;
+    api<{ holidays: Holiday[] }>("/holidays").then((d) => setHolidays(new Set(d.holidays.map((h) => h.holiday_date)))).catch(() => undefined);
+  }, [isAdmin]);
+
+  // Adds every working day from..to (Sundays and holidays are off anyway).
+  function addRange() {
+    if (!range.from) return;
+    const to = range.to && range.to >= range.from ? range.to : range.from;
+    const next = new Map(picked.map((d) => [d.day, d]));
+    for (let d = new Date(`${range.from}T00:00:00`); ; d.setDate(d.getDate() + 1)) {
+      const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      if (ymd > to) break;
+      if (!isDayOff(ymd, holidays) && !next.has(ymd)) next.set(ymd, { day: ymd, portion: "full" });
+    }
+    setPicked([...next.values()].sort((a, b) => a.day.localeCompare(b.day)));
+  }
+
+  async function withdraw(row: LeaveRequest) {
+    if (!window.confirm(`Withdraw your leave for ${leaveDates(row)}?`)) return;
+    setMessage("");
+    try {
+      await api(`/leaves/${row.id}`, { method: "DELETE" });
+      setMessage("Request withdrawn.");
+      await load();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Could not withdraw");
+    }
+  }
 
   async function apply(event: FormEvent) {
     event.preventDefault();
     setBusy(true); setMessage("");
     try {
-      await api("/leaves", { method: "POST", body: JSON.stringify(form) });
-      setForm({ ...form, start_date: today, end_date: today, reason: "" });
+      await api("/leaves", { method: "POST", body: JSON.stringify({ ...form, days: picked }) });
+      setForm({ ...form, reason: "" });
+      setPicked([]);
       setMessage("Sent to your admin for approval.");
       await load();
     } catch (err) {
@@ -2153,8 +2199,7 @@ function Leave({ isAdmin }: { isAdmin: boolean }) {
 
   const pending = rows.filter((r) => r.status === "Pending");
   const settled = rows.filter((r) => r.status !== "Pending");
-  const days = form.start_date && form.end_date && form.end_date >= form.start_date
-    ? Math.round((Date.parse(form.end_date) - Date.parse(form.start_date)) / 86400000) + 1 : 0;
+  const days = picked.reduce((n, d) => n + (d.portion === "half" ? 0.5 : 1), 0);
 
   const list = (items: LeaveRequest[], actions: boolean) => (
     <div className="card divide-y divide-line">
@@ -2174,7 +2219,14 @@ function Leave({ isAdmin }: { isAdmin: boolean }) {
               <button type="button" className="btn btn-primary py-1.5" onClick={() => decide(row.id, "Approved")}>Approve</button>
               <button type="button" className="btn btn-soft py-1.5 text-rose-600" onClick={() => decide(row.id, "Rejected")}>Reject</button>
             </div>
-          ) : <Badge value={row.status} />}
+          ) : (
+            <div className="flex items-center gap-2">
+              <Badge value={row.status} />
+              {!isAdmin && (row.status === "Pending" || (row.status === "Approved" && row.start_date > today)) ? (
+                <button type="button" className="btn btn-ghost px-2.5 py-1 text-xs text-rose-600" onClick={() => withdraw(row)}>Withdraw</button>
+              ) : null}
+            </div>
+          )}
         </div>
       ))}
     </div>
@@ -2203,18 +2255,48 @@ function Leave({ isAdmin }: { isAdmin: boolean }) {
 
           <form onSubmit={apply} className="card space-y-4 p-5">
             <p className="text-[15px] font-semibold text-ink">Apply for leave</p>
-            <div className="grid gap-3 sm:grid-cols-3">
-              <Field label="Type">
-                <select className="input" value={form.leave_type_id} onChange={(e) => setForm({ ...form, leave_type_id: e.target.value })}>
-                  {leaveTypes.map((type) => <option key={type.id} value={type.id}>{type.name}{type.is_paid ? "" : " (unpaid)"}</option>)}
-                </select>
-              </Field>
-              <Field label="From"><input required className="input" type="date" value={form.start_date} onChange={(e) => setForm({ ...form, start_date: e.target.value, end_date: e.target.value > form.end_date ? e.target.value : form.end_date })} /></Field>
-              <Field label="To"><input required className="input" type="date" min={form.start_date} value={form.end_date} onChange={(e) => setForm({ ...form, end_date: e.target.value })} /></Field>
+            <Field label="Type">
+              <select className="input" value={form.leave_type_id} onChange={(e) => setForm({ ...form, leave_type_id: e.target.value })}>
+                {leaveTypes.map((type) => <option key={type.id} value={type.id}>{type.name}{type.is_paid ? "" : " (unpaid)"}</option>)}
+              </select>
+            </Field>
+
+            {/* Pick days: one date, or a range. Add as many as you need. */}
+            <div>
+              <p className="label">Days</p>
+              <div className="flex flex-wrap items-end gap-2">
+                <Field label="From"><input className="input" type="date" value={range.from} onChange={(e) => setRange({ from: e.target.value, to: e.target.value > range.to ? e.target.value : range.to })} /></Field>
+                <Field label="To (optional)"><input className="input" type="date" min={range.from} value={range.to} onChange={(e) => setRange({ ...range, to: e.target.value })} /></Field>
+                <button type="button" className="btn btn-soft" onClick={addRange}><Plus size={15} />Add days</button>
+              </div>
+              <p className="mt-1.5 text-[11.5px] text-ink-3">Add one day or a range, then add more. Sundays and holidays are skipped.</p>
             </div>
+
+            {picked.length ? (
+              <div className="divide-y divide-line rounded-xl border border-line">
+                {picked.map((d) => (
+                  <div key={d.day} className="flex items-center gap-3 px-4 py-2">
+                    <p className="tnum flex-1 text-[13.5px] font-medium text-ink">
+                      {new Date(`${d.day}T00:00:00`).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" })}
+                    </p>
+                    <div className="flex gap-1 rounded-full bg-sunk p-1">
+                      {([["full", "Full day"], ["half", "Half day"]] as const).map(([v, label]) => (
+                        <button key={v} type="button" onClick={() => setPicked(picked.map((x) => (x.day === d.day ? { ...x, portion: v } : x)))}
+                          className={classNames("rounded-full px-3 py-1 text-xs font-semibold transition",
+                            d.portion === v ? "bg-white text-ink shadow-sm" : "text-ink-3 hover:text-ink")}>
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <button type="button" aria-label="Remove day" className="rounded-md p-1 text-ink-4 hover:text-rose-600" onClick={() => setPicked(picked.filter((x) => x.day !== d.day))}><X size={15} /></button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            <p className="text-[11.5px] text-ink-3">Half day: you still work the other half (4 hours) that day.</p>
             <Field label="Reason"><input className="input" value={form.reason} onChange={(e) => setForm({ ...form, reason: e.target.value })} placeholder="Optional" /></Field>
             <div className="flex items-center justify-end gap-3">
-              {days ? <span className="text-[12.5px] text-ink-3">{days} day{days === 1 ? "" : "s"}</span> : null}
+              {days ? <span className="tnum text-[12.5px] text-ink-3">{days} day{days === 1 ? "" : "s"} of leave</span> : null}
               <button className="btn btn-primary" disabled={busy || !days}>{busy ? "Sending…" : "Apply"}</button>
             </div>
           </form>

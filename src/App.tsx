@@ -319,6 +319,14 @@ export function App() {
   }
 
   async function logout() {
+    // An employee who signs out still checked in loses the day unless they
+    // come back and check out, so say so before letting them go.
+    if (user?.role === "Employee") {
+      const open = await api<{ summary: EmployeeSummary }>("/employee/summary")
+        .then((d) => Boolean(d.summary.todayAttendance?.check_in && !d.summary.todayAttendance?.check_out))
+        .catch(() => false);
+      if (open && !window.confirm("You are still checked in.\n\nIf you don't check out today, the whole day counts as a leave (no pay).\n\nPress Cancel and check out from Home first, or OK to sign out anyway.")) return;
+    }
     await api("/logout", { method: "POST" }).catch(() => undefined);
     setUser(null);
     setView("dashboard");
@@ -873,13 +881,37 @@ function EmployeeDashboard({ onView }: { onView: (view: View) => void }) {
       {prompt ? (
         <div className="modal-scrim items-center justify-center p-4">
           <form className="card w-full max-w-md space-y-4 p-6" onSubmit={(e) => { e.preventDefault(); if (reason.trim()) punch(prompt, reason); }}>
-            <h3 className="text-lg font-bold text-ink">{prompt === "check-in" ? "Checking in late" : "Leaving early"}</h3>
-            <p className="text-sm text-ink-3">{prompt === "check-in" ? "Add a short reason for your admin." : "You haven't completed your hours yet. Add a short reason for your admin."}</p>
+            {prompt === "check-in" ? (
+              <>
+                <h3 className="text-xl text-ink">Checking in late</h3>
+                <p className="text-sm text-ink-3">Add a short reason for your admin.</p>
+              </>
+            ) : (() => {
+              // Say plainly what checking out now does to today's pay.
+              const fullDay = summary.shift?.shift_min_hours ?? settings?.shift_min_hours ?? 8;
+              const halfDay = summary.shift?.half_day_min_hours ?? settings?.half_day_min_hours ?? 4;
+              const worked = `${Math.floor(elapsed / 3600)}h ${Math.floor((elapsed % 3600) / 60)}m`;
+              const asLeave = elapsed / 3600 < halfDay;
+              return (
+                <>
+                  <h3 className="text-xl text-ink">{asLeave ? "Today will count as a leave" : "Today will count as a half day"}</h3>
+                  <div className={classNames("rounded-lg px-4 py-3 text-[13.5px]", asLeave ? "bg-rose-50 text-rose-800" : "bg-amber-50 text-amber-800")}>
+                    You've worked <span className="font-semibold">{worked}</span> today.{" "}
+                    {asLeave
+                      ? <>Less than {halfDay} hours counts as a <span className="font-semibold">full day's leave — no pay for today</span>.</>
+                      : <>Less than {fullDay} hours counts as a <span className="font-semibold">half day — half pay for today</span>.</>}
+                  </div>
+                  <p className="text-sm text-ink-3">
+                    {asLeave ? `Stay until ${halfDay}h for a half day, or ${fullDay}h for a full day.` : `Stay until ${fullDay}h for a full day.`} To check out anyway, add a short reason for your admin.
+                  </p>
+                </>
+              );
+            })()}
             <input autoFocus className="input" value={reason} onChange={(e) => setReason(e.target.value)}
               placeholder={prompt === "check-in" ? "e.g. Traffic" : "e.g. Doctor's appointment"} />
             <div className="flex justify-end gap-3">
-              <button type="button" className="btn btn-soft" onClick={() => { setPrompt(null); setReason(""); }}>Cancel</button>
-              <button className="btn btn-primary" disabled={!reason.trim() || busy}>{prompt === "check-in" ? "Check in" : "Check out"}</button>
+              <button type="button" className="btn btn-soft" onClick={() => { setPrompt(null); setReason(""); }}>{prompt === "check-in" ? "Cancel" : "Keep working"}</button>
+              <button className="btn btn-primary" disabled={!reason.trim() || busy}>{prompt === "check-in" ? "Check in" : "Check out anyway"}</button>
             </div>
           </form>
         </div>

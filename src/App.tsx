@@ -147,6 +147,7 @@ type Salary = {
   adjustment?: number;
   adjustment_note?: string | null;
   advance_deduction?: number;
+  waived_days?: number;
 };
 
 type DashboardSummary = {
@@ -2497,16 +2498,33 @@ function Payroll({ isAdmin }: { isAdmin: boolean }) {
     setBusy(false);
   }
 
-  async function payInFull(row: Salary) {
-    if (!window.confirm(`Pay ${row.employee_name} in full for ${monthNames[row.salary_month - 1]} ${row.salary_year}?\n\nEvery cut day (leave, absent, half day, missed check-out) will show as "Paid by admin" in their attendance, and no salary is deducted.`)) return;
+  async function payInFull(row: Salary, keepHalf = false) {
+    const period = `${monthNames[row.salary_month - 1]} ${row.salary_year}`;
+    if (!window.confirm(keepHalf
+      ? `Pay ${row.employee_name} for ${period}, keeping half days as half?\n\nLeave and missed check-out days become "Paid by admin". Half days become "Half day (admin)" and still cost half a day.`
+      : `Pay ${row.employee_name} in full for ${period}?\n\nEvery cut day (leave, half day, missed check-out) becomes "Paid by admin" and no salary is deducted.`)) return;
     setBusy(true); setMessage("");
     try {
-      await api(`/payroll/${row.id}/pay-in-full`, { method: "POST" });
+      await api(`/payroll/${row.id}/pay-in-full`, { method: "POST", body: JSON.stringify({ keepHalf }) });
       setAdjusting(null);
       setOpenId(null);
       await load();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : "Could not update");
+    }
+    setBusy(false);
+  }
+
+  async function undoPayInFull(row: Salary) {
+    if (!window.confirm(`Undo pay in full for ${row.employee_name}, ${monthNames[row.salary_month - 1]} ${row.salary_year}?\n\nThe ${row.waived_days} day(s) it changed go back to what attendance says. Days you set one by one stay as they are.`)) return;
+    setBusy(true); setMessage("");
+    try {
+      await api(`/payroll/${row.id}/undo-pay-in-full`, { method: "POST" });
+      setAdjusting(null);
+      setOpenId(null);
+      await load();
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : "Could not undo");
     }
     setBusy(false);
   }
@@ -2568,6 +2586,7 @@ function Payroll({ isAdmin }: { isAdmin: boolean }) {
                         {row.paid_days} of {row.working_days} days paid
                         {row.deductions > 0 ? ` · −${currency.format(row.deductions)}` : ""}
                         {row.advance_deduction ? ` · −${currency.format(row.advance_deduction)} advance` : ""}
+                        {row.waived_days ? ` · ${row.waived_days} day${row.waived_days === 1 ? "" : "s"} paid by admin` : ""}
                         {row.adjustment ? ` · ${row.adjustment > 0 ? "+" : "−"}${currency.format(Math.abs(row.adjustment))} ${row.adjustment_note ?? ""}` : ""}
                       </span>
                     </span>
@@ -2618,11 +2637,31 @@ function Payroll({ isAdmin }: { isAdmin: boolean }) {
                 ))}
               </div>
               {adjusting.deductions > 0 ? (
-                <button type="button" disabled={busy} onClick={() => payInFull(adjusting)}
-                  className="flex w-full items-center justify-between gap-3 rounded-lg border border-line px-4 py-3 text-left transition hover:border-line-strong hover:bg-sunk">
+                <div className="space-y-2">
+                  <button type="button" disabled={busy} onClick={() => payInFull(adjusting)}
+                    className="flex w-full items-center justify-between gap-3 rounded-lg border border-line px-4 py-3 text-left transition hover:border-line-strong hover:bg-sunk">
+                    <span>
+                      <span className="block text-[13.5px] font-semibold text-ink">Pay in full — waive all cuts</span>
+                      <span className="block text-[12px] text-ink-3">{currency.format(adjusting.deductions)} of cuts become days "Paid by admin"</span>
+                    </span>
+                    <ChevronRight size={16} className="text-ink-4" />
+                  </button>
+                  <button type="button" disabled={busy} onClick={() => payInFull(adjusting, true)}
+                    className="flex w-full items-center justify-between gap-3 rounded-lg border border-line px-4 py-3 text-left transition hover:border-line-strong hover:bg-sunk">
+                    <span>
+                      <span className="block text-[13.5px] font-semibold text-ink">Pay in full, but keep half days as half</span>
+                      <span className="block text-[12px] text-ink-3">Leave days are paid; half days stay at half pay</span>
+                    </span>
+                    <ChevronRight size={16} className="text-ink-4" />
+                  </button>
+                </div>
+              ) : null}
+              {adjusting.waived_days && adjusting.status !== "Done" ? (
+                <button type="button" disabled={busy} onClick={() => undoPayInFull(adjusting)}
+                  className="flex w-full items-center justify-between gap-3 rounded-lg border border-rose-200 px-4 py-3 text-left transition hover:bg-rose-50">
                   <span>
-                    <span className="block text-[13.5px] font-semibold text-ink">Pay in full — waive all cuts</span>
-                    <span className="block text-[12px] text-ink-3">{currency.format(adjusting.deductions)} of cuts become days "Paid by admin"</span>
+                    <span className="block text-[13.5px] font-semibold text-rose-700">Undo pay in full</span>
+                    <span className="block text-[12px] text-ink-3">{adjusting.waived_days} day{adjusting.waived_days === 1 ? "" : "s"} go back to what attendance says</span>
                   </span>
                   <ChevronRight size={16} className="text-ink-4" />
                 </button>

@@ -84,7 +84,8 @@ async function route(context: Context) {
   if (method === "PUT" && path.match(/^\/advances\/\d+$/)) return updateAdvance(db, user, Number(path.split("/").pop()), await readBody(context.request));
   if (method === "DELETE" && path.match(/^\/advances\/\d+$/)) return deleteAdvance(db, user, Number(path.split("/").pop()));
   if (method === "POST" && path === "/payroll/generate") return generatePayroll(db, user, await readBody(context.request));
-  if (method === "POST" && path.match(/^\/payroll\/\d+\/pay-in-full$/)) return payInFull(db, user, Number(path.split("/")[2]));
+  if (method === "POST" && path.match(/^\/payroll\/\d+\/pay-in-full$/)) return payInFull(db, user, Number(path.split("/")[2]), await readBody(context.request));
+  if (method === "POST" && path.match(/^\/payroll\/\d+\/undo-pay-in-full$/)) return undoPayInFull(db, user, Number(path.split("/")[2]));
   if (method === "PUT" && path.startsWith("/payroll/")) return updateSalary(db, user, Number(path.split("/").pop()), await readBody(context.request));
   if (method === "POST" && path === "/holidays") return saveHoliday(db, user, await readBody(context.request));
   if (method === "DELETE" && path.startsWith("/holidays/")) return deleteHoliday(db, user, Number(path.split("/").pop()));
@@ -711,7 +712,13 @@ async function payrollList(db: D1Database, user: AppUser, url: URL) {
   ).bind(...params).all<Record<string, unknown>>();
 
   const salaries = [];
-  for (const row of rows.results) salaries.push(await liveSalary(db, row));
+  for (const row of rows.results) {
+    const m = Number(row.salary_month), y = Number(row.salary_year);
+    const waived = await db.prepare(
+      `SELECT COUNT(*) AS n FROM attendance_day_overrides WHERE employee_id = ? AND day BETWEEN ? AND ? AND (reason LIKE ? OR reason LIKE ?)`,
+    ).bind(row.employee_id, `${y}-${pad(m)}-01`, `${y}-${pad(m)}-${pad(daysInMonthCount(y, m))}`, WAIVED_REASON, HALVED_REASON).first<{ n: number }>();
+    salaries.push({ ...(await liveSalary(db, row)), waived_days: Number(waived?.n) || 0 });
+  }
   return json({ salaries });
 }
 
@@ -848,7 +855,14 @@ async function liveSalary(db: D1Database, row: Record<string, unknown>) {
 // "I paid them in full": every day that would have cost money that month is
 // marked Paid by the admin, so the salary, the payslip and the attendance
 // calendar all agree — the employee sees those days as granted, not as cuts.
-async function payInFull(db: D1Database, actor: AppUser, id: number) {
+// Overrides written by "Pay in full" are tagged in their reason, so they can be
+// told apart from days an admin set one at a time — and undone as a set.
+const WAIVED_REASON = "Paid by admin (was %";
+const HALVED_REASON = "Half day by admin (was %";
+
+async function payInFull(db: D1Database, actor: AppUser, id: number, body: Record<string, unknown> = {}) {
+  // keepHalf: half days stay half (half pay); everything else is paid in full.
+  const keepHalf = Boolean(body.keepHalf);
   const salary = await db.prepare("SELECT s.*, e.user_id FROM salaries s JOIN employees e ON e.id = s.employee_id WHERE s.id = ?").bind(id).first<Record<string, unknown>>();
   if (!salary) return json({ error: "Salary record not found" }, 404);
   const employee = await db.prepare(employeeSelect("WHERE e.id = ?")).bind(salary.employee_id).first<Record<string, unknown>>();
@@ -859,29 +873,52 @@ async function payInFull(db: D1Database, actor: AppUser, id: number) {
   let granted = 0;
   for (const d of days) {
     if (d.factor <= 0 || d.status === "Not joined") continue;
+    const half = keepHalf && d.factor === 0.5;
     await db.prepare(
-      `INSERT INTO attendance_day_overrides (employee_id, day, day_type, reason, created_by) VALUES (?, ?, 'Paid', ?, ?)
-       ON CONFLICT(employee_id, day) DO UPDATE SET day_type = 'Paid', reason = excluded.reason, created_by = excluded.created_by`,
-    ).bind(salary.employee_id, d.day, `Paid by admin (was ${d.status})`, actor.id).run();
+      `INSERT INTO attendance_day_overrides (employee_id, day, day_type, reason, created_by) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(employee_id, day) DO UPDATE SET day_type = excluded.day_type, reason = excluded.reason, created_by = excluded.created_by`,
+    ).bind(salary.employee_id, d.day, half ? "Half Day" : "Paid", half ? `Half day by admin (was ${d.status})` : `Paid by admin (was ${d.status})`, actor.id).run();
     granted += 1;
   }
   // Paid rows keep frozen figures, so bring those in line by hand.
   const gross = Number(salary.status === "Done" ? salary.gross_salary : employee.monthly_salary) || 0;
   const adjustment = Number(salary.adjustment) || 0;
   const notJoined = days.filter((d) => d.status === "Not joined").length;
+  const halved = keepHalf ? days.filter((d) => d.factor === 0.5).length : 0;
   const perDay = days.length ? gross / days.length : 0;
-  const deductions = Math.round(perDay * notJoined);
+  const deductions = Math.round(perDay * (notJoined + halved * 0.5));
   // A paid row's advance is already in its frozen figures; an unpaid one is looked up.
   const advance = salary.status === "Done" ? Number(salary.advance_deduction) || 0 : await advanceFor(db, Number(salary.employee_id), month, year);
   await db.prepare(
     "UPDATE salaries SET paid_days = ?, deductions = ?, advance_deduction = ?, net_salary = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-  ).bind(days.length - notJoined, deductions, advance, Math.round(gross - deductions + adjustment - advance), id).run();
+  ).bind(days.length - notJoined - halved * 0.5, deductions, advance, Math.round(gross - deductions + adjustment - advance), id).run();
   if (granted) {
     await notify(db, Number(salary.user_id), "Salary paid in full",
       `Your ${monthName(month)} ${year} salary is paid in full; ${granted} day${granted === 1 ? "" : "s"} are marked as paid by admin.`);
   }
-  await audit(db, actor, "Salary paid in full", "salaries", id, `${granted} day(s) granted`);
+  await audit(db, actor, keepHalf ? "Salary paid in full (half days kept)" : "Salary paid in full", "salaries", id, `${granted} day(s) granted`);
   return json({ ok: true, granted });
+}
+
+// Takes back "Pay in full": the days it granted go back to what attendance
+// says. Days the admin set one at a time are left alone. A paid month is
+// frozen, so it has to be marked unpaid first.
+async function undoPayInFull(db: D1Database, actor: AppUser, id: number) {
+  const salary = await db.prepare("SELECT s.*, e.user_id FROM salaries s JOIN employees e ON e.id = s.employee_id WHERE s.id = ?").bind(id).first<Record<string, unknown>>();
+  if (!salary) return json({ error: "Salary record not found" }, 404);
+  if (salary.status === "Done") return json({ error: "This salary is marked paid. Mark it unpaid first, then undo." }, 400);
+  const month = Number(salary.salary_month), year = Number(salary.salary_year);
+  const first = `${year}-${pad(month)}-01`, last = `${year}-${pad(month)}-${pad(daysInMonthCount(year, month))}`;
+  const res = await db.prepare(
+    `DELETE FROM attendance_day_overrides WHERE employee_id = ? AND day BETWEEN ? AND ? AND (reason LIKE ? OR reason LIKE ?)`,
+  ).bind(salary.employee_id, first, last, WAIVED_REASON, HALVED_REASON).run();
+  const removed = Number(res.meta.changes) || 0;
+  if (removed) {
+    await notify(db, Number(salary.user_id), "Salary recalculated",
+      `Your ${monthName(month)} ${year} salary is back to being worked out from attendance.`);
+  }
+  await audit(db, actor, "Pay in full undone", "salaries", id, `${removed} day(s) back to attendance`);
+  return json({ ok: true, removed });
 }
 
 async function generatePayroll(db: D1Database, actor: AppUser, body: Record<string, unknown>) {

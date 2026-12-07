@@ -212,19 +212,6 @@ function openBreakOf(row?: AttendanceRecord): AttendanceBreak | undefined {
   return row.break_start && !row.break_end ? { id: 0, break_start: row.break_start } : undefined;
 }
 
-// Actual worked duration as "Hh Mm Ss" = (check-out − check-in) − all breaks. Falls back to stored hours.
-function workedHMS(row: AttendanceRecord): string {
-  const ci = timeToSeconds(row.check_in);
-  const co = timeToSeconds(row.check_out);
-  if (ci == null || co == null) {
-    return row.total_hours !== undefined ? `${Number(row.total_hours).toFixed(1)} hrs` : "-";
-  }
-  const sec = Math.max(0, co - ci - closedBreakSeconds(row));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  return `${h}h ${m}m ${s}s`;
-}
 
 async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(`/api${path}`, {
@@ -1351,6 +1338,7 @@ type GridResponse = {
 
 function dayTone(status: string) {
   if (["Present", "Holiday", "Paid leave", "Paid", "Paid by admin"].includes(status)) return "bg-emerald-50 text-emerald-700 border-emerald-200";
+  if (status === "Late") return "bg-amber-50 text-amber-800 border-amber-200";
   if (["Half day", "No check-in", "Half Day", "Half day (admin)"].includes(status)) return "bg-amber-50 text-amber-700 border-amber-200";
   if (["Absent", "Unpaid leave", "Unpaid", "Unpaid (admin)", "Not joined", "Leave"].includes(status)) return "bg-rose-50 text-rose-700 border-rose-200";
   return "bg-sunk text-ink-2 border-line";
@@ -1647,110 +1635,6 @@ const STATUS_COLOUR: Record<string, string> = {
   "On Leave": VIZ.neutral,
 };
 
-// A month of attendance is a shape, not a list — so the month is drawn as a
-// month. The table underneath still carries every detail for anyone auditing a
-// particular day.
-function AttendanceCalendar({ year, month, byDay, headcount, single, onDay }: {
-  year: number; month: number;
-  byDay: Map<string, AttendanceRecord[]>;
-  headcount: number;
-  single: boolean;
-  onDay?: (date: string) => void;
-}) {
-  const days = new Date(year, month, 0).getDate();
-  const firstDow = new Date(year, month - 1, 1).getDay();
-
-  return (
-    <div className="card p-4">
-      <div className="mb-3 grid grid-cols-7 gap-1.5 text-center text-[10px] font-semibold uppercase tracking-[0.07em] text-ink-3">
-        {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((d) => <div key={d}>{d}</div>)}
-      </div>
-      <div className="grid grid-cols-7 gap-1.5">
-        {Array.from({ length: firstDow }).map((_, i) => <div key={`pad${i}`} />)}
-        {Array.from({ length: days }).map((_, i) => {
-          const date = `${year}-${String(month).padStart(2, "0")}-${String(i + 1).padStart(2, "0")}`;
-          const records = byDay.get(date) ?? [];
-          const isToday = date === today;
-          const isSunday = new Date(year, month - 1, i + 1).getDay() === 0;
-          const one = single ? records[0] : null;
-
-          return (
-            <button type="button" key={date} onClick={() => onDay?.(date)}
-              title={records.length ? records.map((r) => `${r.employee_name ?? "You"}: ${attendanceLabel(r)}`).join("\n") : undefined}
-              className={classNames(
-                "min-h-[62px] rounded-lg border p-1.5 text-left align-top transition-colors duration-150 hover:border-line-strong",
-                isToday ? "border-brand bg-brand-tint" : isSunday ? "border-line bg-sunk" : "border-line bg-white",
-              )}>
-              <div className="flex items-baseline justify-between">
-                <span className={classNames("tnum text-[11px] font-semibold", isToday ? "text-brand" : "text-ink-2")}>{i + 1}</span>
-                {isSunday ? <span className="text-[8.5px] font-medium uppercase text-ink-4">Off</span> : null}
-              </div>
-
-              {one ? (
-                <div className="mt-1">
-                  {/* A phone cell is ~38px wide — "Half Day" does not fit, so the
-                      label gives way to the dot and the tooltip carries it. */}
-                  <span className={classNames("badge hidden w-full justify-center !px-1 !text-[9px] sm:inline-flex", statusTone(attendanceLabel(one)))}>
-                    {one.override_type ? attendanceLabel(one) : one.missed_checkout ? "No check-out" : attendanceLabel(one)}
-                  </span>
-                  <span className="mx-auto block h-2 w-2 rounded-full sm:hidden"
-                    style={{ background: attendanceColour(one) }} />
-                  {one.check_in ? <p className="tnum mt-1 text-center text-[9.5px] text-ink-3">{one.check_in.slice(0, 5)}</p> : null}
-                </div>
-              ) : records.length ? (
-                <div className="mt-1.5">
-                  <div className="flex flex-wrap gap-[3px]">
-                    {records.slice(0, 8).map((r) => (
-                      <span key={r.id} title={`${r.employee_name}: ${r.status}`}
-                        className="h-[7px] w-[7px] rounded-full"
-                        style={{ background: attendanceColour(r) }} />
-                    ))}
-                  </div>
-                  <p className="tnum mt-1 text-[9.5px] text-ink-3">
-                    {records.filter((r) => r.status === "Present" || r.status === "Late").length}/{headcount || records.length} in
-                  </p>
-                </div>
-              ) : null}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Status colours never carry meaning alone. */}
-      <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t pt-3" style={{ borderColor: "var(--line)" }}>
-        {["Present", "Late", "Half Day", "Absent", "On Leave"].map((s) => (
-          <span key={s} className="flex items-center gap-1.5 text-[11px] text-ink-3">
-            <span className="h-2 w-2 rounded-full" style={{ background: STATUS_COLOUR[s] ?? VIZ.neutral }} />
-            {s === "On Leave" ? "Leave" : s}
-          </span>
-        ))}
-        <span className="flex items-center gap-1.5 text-[11px] text-ink-3">
-          <span className="h-2 w-2 rounded-full ring-2 ring-emerald-200" style={{ background: VIZ.good }} />
-          Paid by admin
-        </span>
-      </div>
-    </div>
-  );
-}
-
-// What a record is called on screen. A missed check-out is stored as leave, and
-// says so.
-function attendanceLabel(r: Pick<AttendanceRecord, "status" | "missed_checkout" | "override_type">) {
-  // What the admin decided about a day outranks what the clock recorded.
-  if (r.override_type === "Paid") return "Paid by admin";
-  if (r.override_type === "Half Day") return "Half day (admin)";
-  if (r.override_type === "Unpaid") return "Unpaid (admin)";
-  if (r.status === "On Leave") return "Leave";
-  return r.status;
-}
-
-function attendanceColour(r: AttendanceRecord) {
-  if (r.override_type === "Paid") return VIZ.good;
-  if (r.override_type === "Half Day") return VIZ.serious;
-  if (r.override_type === "Unpaid") return VIZ.critical;
-  return STATUS_COLOUR[r.status] ?? VIZ.neutral;
-}
-
 // One picker for "whose", with former employees kept apart at the bottom.
 function PersonPicker({ value, onChange, people, allLabel = "Everyone" }: {
   value: string; onChange: (id: string) => void; people: Employee[]; allLabel?: string;
@@ -1786,18 +1670,34 @@ function MonthStepper({ month, year, onChange, max }: { month: number; year: num
   );
 }
 
+// One day for one person, exactly as salary counts it.
+type DayVerdict = { day: string; status: string; factor: number; hours: number; check_in?: string | null; check_out?: string | null; note?: string; cost: number };
+type PersonMonth = { name: string; perDay: number; days: DayVerdict[] };
+
+// The colour of a day: green costs nothing, amber costs half, red costs it all.
+function verdictDot(d: DayVerdict) {
+  if (["Sunday", "Holiday", "Upcoming", "Today", "Working", "Not joined"].includes(d.status)) return "#cfcac2";
+  if (d.factor >= 1) return VIZ.critical;
+  if (d.factor > 0) return VIZ.serious;
+  if (d.status === "Late") return VIZ.warning;
+  return VIZ.good;
+}
+
+const ADMIN_DAY = { "Paid by admin": "Paid", "Half day (admin)": "Half Day", "Unpaid (admin)": "Unpaid" } as Record<string, string>;
+
 function Attendance({ isAdmin }: { isAdmin: boolean }) {
   const now = new Date();
-  const [rows, setRows] = useState<AttendanceRecord[]>([]);
+  const [breakdown, setBreakdown] = useState<Record<string, PersonMonth>>({});
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [month, setMonth] = useState(now.getMonth() + 1);
   const [year, setYear] = useState(now.getFullYear());
   const [employeeId, setEmployeeId] = useState("");
   const [openDay, setOpenDay] = useState<string | null>(null);
-  const [editing, setEditing] = useState<AttendanceRecord | null>(null);
-  const [form, setForm] = useState({ employee_id: 0, attendance_date: "", check_in: "", check_out: "", break_start: "", break_end: "", status: "Present" });
-  // Calendar for the shape of the month, list for reading times row by row.
-  // Whichever you last used opens next time.
+  const [editing, setEditing] = useState<{ employeeId: string; name: string; day: DayVerdict } | null>(null);
+  const [form, setForm] = useState({ check_in: "", check_out: "", count_as: "Auto" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // Calendar for the shape of the month, list for reading it day by day.
   const [layout, setLayout] = useState<"calendar" | "list">(() => {
     try { return localStorage.getItem("fast_hrms_attendance_view") === "list" ? "list" : "calendar"; } catch { return "calendar"; }
   });
@@ -1809,69 +1709,71 @@ function Attendance({ isAdmin }: { isAdmin: boolean }) {
   async function load() {
     const search = new URLSearchParams({ start: monthStart, end: monthEnd });
     if (isAdmin && employeeId) search.set("employeeId", employeeId);
-    const data = await api<{ attendance: AttendanceRecord[]; employees?: Employee[]; overrides?: Array<{ employee_id: number; day: string; day_type: "Paid" | "Half Day" | "Unpaid"; reason?: string | null; employee_name?: string }> }>(`/attendance?${search.toString()}`);
-    // Days the admin decided on with no check-in at all still belong on the calendar.
-    const decided: AttendanceRecord[] = (data.overrides ?? []).map((o, i) => ({
-      id: -(i + 1), employee_id: o.employee_id, employee_name: o.employee_name, attendance_date: o.day,
-      total_hours: 0, status: "Absent", override_type: o.day_type, override_reason: o.reason ?? null,
-    }));
-    setRows([...data.attendance, ...decided]);
+    const data = await api<{ breakdown: Record<string, PersonMonth>; employees?: Employee[] }>(`/attendance?${search.toString()}`);
+    setBreakdown(data.breakdown ?? {});
     if (data.employees) setEmployees(data.employees);
   }
 
   useEffect(() => { load().catch(console.error); }, [month, year, employeeId]);
 
-  const byDay = useMemo(() => {
-    const m = new Map<string, AttendanceRecord[]>();
-    for (const r of rows) m.set(r.attendance_date, [...(m.get(r.attendance_date) ?? []), r]);
-    return m;
-  }, [rows]);
-
-  const tally = useMemo(() => {
-    const t: Record<string, number> = { Present: 0, Late: 0, "Half Day": 0, Absent: 0, "On Leave": 0 };
-    for (const r of rows) if (!r.override_type && t[r.status] !== undefined) t[r.status] += 1;
-    return t;
-  }, [rows]);
-  const granted = rows.filter((r) => r.override_type === "Paid").length;
-
-  const single = !isAdmin || !!employeeId;
-  const activePeople = employees.filter((e) => e.employment_status === "Active");
+  const people = Object.entries(breakdown);
+  const single = people.length === 1;
   const picked = employees.find((e) => String(e.id) === employeeId);
 
-  function startEdit(r: AttendanceRecord) {
-    setEditing(r);
-    setForm({
-      employee_id: r.employee_id, attendance_date: r.attendance_date,
-      check_in: r.check_in ?? "", check_out: r.check_out ?? "",
-      break_start: r.break_start ?? "", break_end: r.break_end ?? "",
-      status: r.status,
-    });
+  // Month totals, the way payroll will see them.
+  const totals = useMemo(() => {
+    let present = 0, half = 0, leave = 0, cut = 0;
+    for (const [, p] of people) {
+      // Rounded once per person, the way payroll rounds its deduction.
+      cut += Math.round(p.perDay * p.days.reduce((n, d) => n + d.factor, 0));
+      for (const d of p.days) {
+        if (d.status === "Present" || d.status === "Late") present += 1;
+        if (d.factor === 0.5) half += 1;
+        if (d.factor >= 1 && d.status !== "Not joined") leave += 1;
+      }
+    }
+    return { present, half, leave, cut };
+  }, [breakdown]);
+
+  function startEdit(id: string, name: string, d: DayVerdict) {
+    setError("");
+    setEditing({ employeeId: id, name, day: d });
+    setForm({ check_in: d.check_in?.slice(0, 5) ?? "", check_out: d.check_out?.slice(0, 5) ?? "", count_as: ADMIN_DAY[d.status] ?? "Auto" });
   }
 
   async function saveEdit(e: FormEvent) {
     e.preventDefault();
+    if (!editing) return;
+    setBusy(true); setError("");
     try {
-      await api("/attendance/manual", { method: "POST", body: JSON.stringify(form) });
+      const timesChanged = form.check_in !== (editing.day.check_in?.slice(0, 5) ?? "") || form.check_out !== (editing.day.check_out?.slice(0, 5) ?? "");
+      if (timesChanged && form.check_in) {
+        await api("/attendance/manual", { method: "POST", body: JSON.stringify({
+          employee_id: Number(editing.employeeId), attendance_date: editing.day.day,
+          check_in: form.check_in, check_out: form.check_out, status: "Present",
+        }) });
+      }
+      // "Count as" is the admin's decision for the day; Auto hands it back to the hours.
+      await api("/attendance/day-override", { method: "POST", body: JSON.stringify({
+        employee_id: Number(editing.employeeId), day: editing.day.day, day_type: form.count_as, reason: "Set by admin",
+      }) });
       setEditing(null);
       await load();
     } catch (err) {
-      alert(err instanceof Error ? err.message : "Could not save");
+      setError(err instanceof Error ? err.message : "Could not save");
     }
+    setBusy(false);
   }
 
-  const dayRecords = openDay ? (byDay.get(openDay) ?? []) : [];
-  // On the everyone-view, a day also lists who never checked in.
-  const dayMissing = openDay && isAdmin && !employeeId
-    ? activePeople.filter((p) => !dayRecords.some((r) => r.employee_id === p.id) && (!p.joining_date || p.joining_date <= openDay))
-    : [];
+  const days = new Date(year, month, 0).getDate();
+  const firstDow = new Date(year, month - 1, 1).getDay();
+  const rowsFor = (date: string) => people.map(([id, p]) => ({ id, name: p.name, d: p.days.find((x) => x.day === date)! })).filter((r) => r.d);
 
   return (
     <section className="space-y-5">
       <PageTitle
         title="Attendance"
-        description={layout === "list"
-          ? (isAdmin ? "Every check-in this month. Edit a row to fix it." : "Every day you checked in this month.")
-          : (isAdmin ? "Click any day to see who was in, and to fix a record." : "Your month at a glance. Click a day for its times.")}
+        description={isAdmin ? "Each day counted the way salary counts it. Click a day to see it or change it." : "Each day counted the way your salary counts it."}
       />
 
       <div className="card flex flex-wrap items-center gap-3 p-3">
@@ -1888,59 +1790,100 @@ function Attendance({ isAdmin }: { isAdmin: boolean }) {
           ))}
         </div>
         <p className="tnum ml-auto text-[12.5px] text-ink-3">
-          {single
-            ? `${tally.Present + tally.Late} present · ${tally.Late} late · ${tally["Half Day"]} half · ${tally["On Leave"]} leave · ${tally.Absent} absent${granted ? ` · ${granted} paid by admin` : ""}`
-            : `${activePeople.length} people · ${rows.filter((r) => r.status === "Present" || r.status === "Late").length} check-ins this month`}
+          {totals.present} present · {totals.half} half · {totals.leave} leave
+          {totals.cut ? <> · <span className="font-semibold text-rose-600">−{currency.format(totals.cut)}</span> salary</> : null}
         </p>
       </div>
 
-      {picked && picked.employment_status !== "Active" ? (
-        <p className="text-[12.5px] font-medium text-ink-3">Showing a former employee.</p>
-      ) : null}
+      {picked && picked.employment_status !== "Active" ? <p className="text-[12.5px] font-medium text-ink-3">Showing a former employee.</p> : null}
+
+      <p className="text-[12px] text-ink-3">
+        Full day = 8 hours · Half day = 4 hours (half a day's pay) · Less than that, no check-in or no check-out = leave (no pay).
+        A day's pay is the monthly salary ÷ days in the month.
+      </p>
 
       {layout === "calendar" ? (
-        <AttendanceCalendar year={year} month={month} byDay={byDay} headcount={activePeople.length || 1} single={single} onDay={setOpenDay} />
+        <div className="card p-4">
+          <div className="mb-3 grid grid-cols-7 gap-1.5 text-center text-[10px] font-semibold uppercase tracking-[0.07em] text-ink-3">
+            {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((d) => <div key={d}>{d}</div>)}
+          </div>
+          <div className="grid grid-cols-7 gap-1.5">
+            {Array.from({ length: firstDow }).map((_, i) => <div key={`pad${i}`} />)}
+            {Array.from({ length: days }).map((_, i) => {
+              const date = `${year}-${String(month).padStart(2, "0")}-${String(i + 1).padStart(2, "0")}`;
+              const rows = rowsFor(date);
+              const isSunday = new Date(year, month - 1, i + 1).getDay() === 0;
+              const one = single ? rows[0]?.d : null;
+              const cost = rows.reduce((n, r) => n + r.d.cost, 0);
+              return (
+                <button type="button" key={date} onClick={() => setOpenDay(date)}
+                  className={classNames("min-h-[70px] rounded-lg border p-1.5 text-left align-top transition-colors duration-150 hover:border-line-strong",
+                    date === today ? "border-brand bg-brand-tint" : isSunday ? "border-line bg-sunk" : "border-line bg-white")}>
+                  <div className="flex items-baseline justify-between">
+                    <span className={classNames("tnum text-[11px] font-semibold", date === today ? "text-ember" : "text-ink-2")}>{i + 1}</span>
+                    {isSunday ? <span className="text-[8.5px] font-medium uppercase text-ink-4">Off</span> : null}
+                  </div>
+                  {one && !["Sunday", "Upcoming"].includes(one.status) ? (
+                    <div className="mt-1">
+                      <span className={classNames("badge hidden w-full justify-center border !px-1 !text-[9px] sm:inline-flex", dayTone(one.status))}>{one.status}</span>
+                      <span className="mx-auto block h-2 w-2 rounded-full sm:hidden" style={{ background: verdictDot(one) }} />
+                      {one.check_in ? <p className="tnum mt-1 text-center text-[9.5px] text-ink-3">{one.check_in.slice(0, 5)}{one.check_out ? `–${one.check_out.slice(0, 5)}` : ""}</p> : null}
+                      {one.cost ? <p className="tnum text-center text-[9.5px] font-semibold text-rose-600">−{currency.format(one.cost)}</p> : null}
+                    </div>
+                  ) : !single && rows.length && !isSunday && rows.some((r) => r.d.status !== "Upcoming") ? (
+                    <div className="mt-1.5">
+                      <div className="flex flex-wrap gap-[3px]">
+                        {rows.map((r) => <span key={r.id} title={`${r.name}: ${r.d.status}`} className="h-[7px] w-[7px] rounded-full" style={{ background: verdictDot(r.d) }} />)}
+                      </div>
+                      <p className="tnum mt-1 text-[9.5px] text-ink-3">{rows.filter((r) => r.d.factor === 0 && r.d.check_in).length}/{rows.length} in</p>
+                      {cost ? <p className="tnum text-[9.5px] font-semibold text-rose-600">−{currency.format(cost)}</p> : null}
+                    </div>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t pt-3" style={{ borderColor: "var(--line)" }}>
+            {[["Full day / paid", VIZ.good], ["Late", VIZ.warning], ["Half day (½ pay)", VIZ.serious], ["Leave (no pay)", VIZ.critical], ["Off / not yet", "#cfcac2"]].map(([label, colour]) => (
+              <span key={label} className="flex items-center gap-1.5 text-[11px] text-ink-3">
+                <span className="h-2 w-2 rounded-full" style={{ background: colour }} />{label}
+              </span>
+            ))}
+          </div>
+        </div>
       ) : (
         <div className="card overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[640px] text-left text-sm">
+            <table className="w-full min-w-[720px] text-left text-sm">
               <thead className="table-header">
                 <tr>
-                  <th className="whitespace-nowrap px-5 py-2.5">Date</th>
-                  {isAdmin ? <th className="whitespace-nowrap px-5 py-2.5">Employee</th> : null}
-                  <th className="whitespace-nowrap px-5 py-2.5">Check in</th>
-                  <th className="whitespace-nowrap px-5 py-2.5">Check out</th>
-                  <th className="whitespace-nowrap px-5 py-2.5">Worked</th>
-                  <th className="whitespace-nowrap px-5 py-2.5">Status</th>
-                  {isAdmin ? <th className="whitespace-nowrap px-5 py-2.5" /> : null}
+                  {["Date", ...(single ? [] : ["Employee"]), "In", "Out", "Counts as", "Salary", ...(isAdmin ? [""] : [])].map((h, i) => (
+                    <th key={`${h}${i}`} className="whitespace-nowrap px-5 py-2.5">{h}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
-                {rows.length ? [...rows].sort((a, b) => b.attendance_date.localeCompare(a.attendance_date) || (a.employee_name ?? "").localeCompare(b.employee_name ?? "")).map((r) => (
-                  <tr key={r.id} className="bg-white hover:bg-[var(--surface-sunk)]">
-                    <td className="tnum whitespace-nowrap px-5 py-3 text-ink-2">
-                      {new Date(`${r.attendance_date}T00:00:00`).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" })}
-                    </td>
-                    {isAdmin ? <td className="px-5 py-3 font-semibold text-ink">{r.employee_name}</td> : null}
-                    <td className="tnum px-5 py-3 text-ink-2">
-                      {r.check_in?.slice(0, 5) ?? "—"}
-                      {r.late_checkin_reason ? <span className="block text-[11px] text-amber-700">{r.late_checkin_reason}</span> : null}
-                    </td>
-                    <td className="tnum px-5 py-3 text-ink-2">
-                      {r.check_out?.slice(0, 5) ?? (r.missed_checkout ? <span className="text-rose-600">Missed</span> : "—")}
-                      {r.early_checkout_reason ? <span className="block text-[11px] text-amber-700">{r.early_checkout_reason}</span> : null}
-                    </td>
-                    <td className="tnum px-5 py-3 text-ink-2">{r.check_in && r.check_out ? workedHMS(r) : "—"}</td>
-                    <td className="px-5 py-3"><Badge value={attendanceLabel(r)} /></td>
-                    {isAdmin ? (
-                      <td className="px-5 py-3 text-right">
-                        {r.id > 0 ? <button type="button" className="btn btn-ghost px-2 py-1 text-xs" onClick={() => startEdit(r)}><Pencil size={13} />Edit</button> : null}
+                {Array.from({ length: days }).map((_, i) => days - i).flatMap((n) => {
+                  const date = `${year}-${String(month).padStart(2, "0")}-${String(n).padStart(2, "0")}`;
+                  return rowsFor(date).filter((r) => !["Sunday", "Upcoming"].includes(r.d.status)).map((r) => (
+                    <tr key={`${date}${r.id}`} className="bg-white hover:bg-[var(--surface-sunk)]">
+                      <td className="tnum whitespace-nowrap px-5 py-3 text-ink-2">{new Date(`${date}T00:00:00`).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" })}</td>
+                      {single ? null : <td className="px-5 py-3 font-semibold text-ink">{r.name}</td>}
+                      <td className="tnum px-5 py-3 text-ink-2">{r.d.check_in?.slice(0, 5) ?? "—"}</td>
+                      <td className="tnum px-5 py-3 text-ink-2">{r.d.check_out?.slice(0, 5) ?? "—"}</td>
+                      <td className="px-5 py-3">
+                        <span className={classNames("badge border", dayTone(r.d.status))}>{r.d.status}</span>
+                        {r.d.note ? <span className="mt-0.5 block text-[11px] text-ink-3">{r.d.note}</span> : null}
                       </td>
-                    ) : null}
-                  </tr>
-                )) : (
-                  <tr><td colSpan={isAdmin ? 7 : 5} className="px-5 py-12 text-center text-[13.5px] text-ink-3">Nothing recorded this month.</td></tr>
-                )}
+                      <td className="tnum px-5 py-3">{r.d.cost ? <span className="font-semibold text-rose-600">−{currency.format(r.d.cost)}</span> : <span className="text-ink-4">—</span>}</td>
+                      {isAdmin ? (
+                        <td className="px-5 py-3 text-right">
+                          <button type="button" className="btn btn-ghost px-2 py-1 text-xs" onClick={() => startEdit(r.id, r.name, r.d)}><Pencil size={13} />Edit</button>
+                        </td>
+                      ) : null}
+                    </tr>
+                  ));
+                })}
               </tbody>
             </table>
           </div>
@@ -1953,37 +1896,26 @@ function Attendance({ isAdmin }: { isAdmin: boolean }) {
         <div className="modal-scrim items-start justify-center overflow-y-auto p-4">
           <div className="card my-8 w-full max-w-lg p-6">
             <div className="flex items-start justify-between gap-4">
-              <h3 className="text-lg font-bold text-ink">
-                {new Date(`${openDay}T00:00:00`).toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })}
-              </h3>
+              <h3 className="text-xl text-ink">{new Date(`${openDay}T00:00:00`).toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })}</h3>
               <button type="button" aria-label="Close" className="rounded-lg p-1.5 text-ink-4 hover:bg-sunk" onClick={() => setOpenDay(null)}><X size={20} /></button>
             </div>
             <div className="mt-4 divide-y divide-line">
-              {dayRecords.map((r) => (
+              {rowsFor(openDay).map((r) => (
                 <div key={r.id} className="flex items-start gap-3 py-3">
                   <div className="min-w-0 flex-1">
-                    {!single || isAdmin ? <p className="text-[13.5px] font-semibold text-ink">{r.employee_name ?? "You"}</p> : null}
+                    {!single || isAdmin ? <p className="text-[13.5px] font-semibold text-ink">{r.name}</p> : null}
                     <p className="tnum text-[12.5px] text-ink-3">
-                      {r.check_in ? `In ${r.check_in.slice(0, 5)}` : "No check-in"}
-                      {r.check_out ? ` · Out ${r.check_out.slice(0, 5)}` : ""}
-                      {r.check_out ? ` · ${workedHMS(r)}` : ""}
+                      {r.d.check_in ? `In ${r.d.check_in.slice(0, 5)}` : "No check-in"}{r.d.check_out ? ` · Out ${r.d.check_out.slice(0, 5)}` : ""}
                     </p>
-                    {r.override_type ? <p className="mt-0.5 text-[12px] font-medium text-emerald-700">{r.override_reason || "Set by admin"}</p>
-                      : r.missed_checkout ? <p className="mt-0.5 text-[12px] font-medium text-rose-600">Didn't check out — counted as leave</p> : null}
-                    {r.late_checkin_reason ? <p className="mt-0.5 text-[12px] text-amber-700">Late: {r.late_checkin_reason}</p> : null}
-                    {r.early_checkout_reason ? <p className="mt-0.5 text-[12px] text-amber-700">Left early: {r.early_checkout_reason}</p> : null}
+                    {r.d.note ? <p className="mt-0.5 text-[12px] text-ink-3">{r.d.note}</p> : null}
+                    {r.d.cost ? <p className="tnum mt-0.5 text-[12px] font-semibold text-rose-600">−{currency.format(r.d.cost)} from salary</p> : null}
                   </div>
-                  <Badge value={attendanceLabel(r)} />
-                  {isAdmin && r.id > 0 ? <button type="button" className="btn btn-ghost px-2 py-1 text-xs" onClick={() => startEdit(r)}><Pencil size={13} />Edit</button> : null}
+                  <span className={classNames("badge border", dayTone(r.d.status))}>{r.d.status}</span>
+                  {isAdmin && !["Upcoming"].includes(r.d.status) ? (
+                    <button type="button" className="btn btn-ghost px-2 py-1 text-xs" onClick={() => { setOpenDay(null); startEdit(r.id, r.name, r.d); }}><Pencil size={13} />Edit</button>
+                  ) : null}
                 </div>
               ))}
-              {dayMissing.map((p) => (
-                <div key={`m${p.id}`} className="flex items-center gap-3 py-3">
-                  <p className="flex-1 text-[13.5px] font-semibold text-ink-3">{p.full_name}</p>
-                  <span className="text-[12px] text-ink-4">No check-in</span>
-                </div>
-              ))}
-              {!dayRecords.length && !dayMissing.length ? <p className="py-6 text-center text-[13.5px] text-ink-3">Nothing recorded for this day.</p> : null}
             </div>
           </div>
         </div>
@@ -1992,24 +1924,26 @@ function Attendance({ isAdmin }: { isAdmin: boolean }) {
       {editing ? (
         <div className="modal-scrim items-center justify-center p-4">
           <form onSubmit={saveEdit} className="card w-full max-w-md space-y-4 p-6">
-            <h3 className="text-lg font-bold text-ink">Fix {editing.employee_name}'s day</h3>
-            <p className="text-xs text-ink-3">{editing.attendance_date}. Saving replaces what was recorded.</p>
+            <div>
+              <h3 className="text-xl text-ink">{editing.name}</h3>
+              <p className="text-xs text-ink-3">{new Date(`${editing.day.day}T00:00:00`).toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" })} · now <span className="font-semibold">{editing.day.status}</span></p>
+            </div>
+            {error ? <div className="rounded-lg bg-rose-50 px-3 py-2 text-sm font-semibold text-rose-700">{error}</div> : null}
             <div className="grid grid-cols-2 gap-4">
               <Field label="Check in"><input className="input" type="time" value={form.check_in} onChange={(e) => setForm({ ...form, check_in: e.target.value })} /></Field>
               <Field label="Check out"><input className="input" type="time" value={form.check_out} onChange={(e) => setForm({ ...form, check_out: e.target.value })} /></Field>
             </div>
-            <Field label="Status">
-              <select className="input" value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>
-                <option value="Present">Present</option>
-                <option value="Late">Late</option>
-                <option value="Half Day">Half day</option>
-                <option value="Absent">Absent</option>
-                <option value="On Leave">Leave</option>
+            <Field label="Count this day as">
+              <select className="input" value={form.count_as} onChange={(e) => setForm({ ...form, count_as: e.target.value })}>
+                <option value="Auto">Auto — from the hours worked</option>
+                <option value="Paid">Full day — full pay</option>
+                <option value="Half Day">Half day — half pay</option>
+                <option value="Unpaid">Leave — no pay</option>
               </select>
             </Field>
-            <div className="flex justify-end gap-3 pt-2">
+            <div className="flex justify-end gap-3 pt-1">
               <button type="button" className="btn btn-soft" onClick={() => setEditing(null)}>Cancel</button>
-              <button type="submit" className="btn btn-primary">Save</button>
+              <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? "Saving…" : "Save"}</button>
             </div>
           </form>
         </div>

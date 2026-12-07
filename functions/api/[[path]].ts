@@ -376,7 +376,27 @@ async function attendanceList(db: D1Database, user: AppUser, url: URL) {
   // Everyone is offered in the picker — inactive people last — so a former
   // employee's record is one selection away, but never in the default view.
   const employees = user.role === "Superadmin" ? (await db.prepare(employeeSelect(everyoneOrder)).all()).results : undefined;
-  return json({ attendance: rows, overrides, employees });
+
+  // The same day-by-day verdicts payroll uses, so the calendar and the salary
+  // can never disagree: one person if one is picked, otherwise everyone active.
+  const start = url.searchParams.get("start") || dateOnly();
+  const month = Number(start.slice(5, 7));
+  const year = Number(start.slice(0, 4));
+  const picked = user.role === "Employee" ? user.employeeId : Number(url.searchParams.get("employeeId")) || null;
+  const people = picked
+    ? (await db.prepare(employeeSelect("WHERE e.id = ?")).bind(picked).all<Record<string, unknown>>()).results
+    : (await db.prepare(employeeSelect("WHERE e.employment_status = 'Active' ORDER BY e.full_name")).all<Record<string, unknown>>()).results;
+  const breakdown: Record<string, { name: string; perDay: number; days: Array<DayFactor & { cost: number }> }> = {};
+  for (const person of people) {
+    const days = await monthDayBreakdown(db, person, month, year);
+    const perDay = days.length ? (Number(person.monthly_salary) || 0) / days.length : 0;
+    breakdown[String(person.id)] = {
+      name: String(person.full_name),
+      perDay,
+      days: days.map((d) => ({ ...d, cost: Math.round(perDay * d.factor) })),
+    };
+  }
+  return json({ attendance: rows, overrides, employees, breakdown });
 }
 
 async function attendanceRows(db: D1Database, user: AppUser, url: URL) {
@@ -482,7 +502,9 @@ async function checkOut(db: D1Database, user: AppUser, body: Record<string, unkn
   // Worked hours = span minus every break taken today.
   const breakHours = await breakHoursFor(db, current);
   const hours = Math.max(0, hoursBetween(current.check_in, checkOutTime) - breakHours);
-  const status = hours < shift.half_day_min_hours ? "Half Day" : current.status;
+  // Same rule as salary: full-day hours keep Present/Late, half-day hours make a
+  // half day, anything shorter is not a working day.
+  const status = hours >= shift.shift_min_hours ? current.status : hours >= shift.half_day_min_hours ? "Half Day" : "Absent";
   const reason = text(body.early_checkout_reason) || null;
   await db.prepare("UPDATE attendance SET check_out = ?, total_hours = ?, status = ?, early_checkout_reason = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
     .bind(checkOutTime, hours, status, reason, current.id).run();
@@ -817,8 +839,8 @@ async function liveSalary(db: D1Database, row: Record<string, unknown>) {
     advance_deduction: advance,
     net_salary: Math.round(gross - deductions + adjustment - advance),
     present_days: days.filter((d) => d.status === "Present").length,
-    half_days: days.filter((d) => d.status === "Half day" || d.status === "No check-in").length,
-    absent_days: days.filter((d) => d.status === "Absent").length,
+    half_days: days.filter((d) => d.factor === 0.5).length,
+    absent_days: days.filter((d) => d.status === "Leave" || d.status === "Unpaid (admin)").length,
     live: true,
   };
 }
@@ -878,8 +900,8 @@ async function generatePayroll(db: D1Database, actor: AppUser, body: Record<stri
     const deductionDays = days.reduce((sum, d) => sum + d.factor, 0);
     const paidLeaveDays = days.filter((d) => d.status === "Paid leave").length;
     const unpaidLeaveDays = days.filter((d) => d.status === "Unpaid leave").length;
-    const absentDays = days.filter((d) => d.status === "Absent" || d.status === "Not joined").length
-      + days.filter((d) => d.status === "Half day" || d.status === "No check-in").length * 0.5;
+    const absentDays = days.filter((d) => d.factor === 1 && d.status !== "Unpaid leave").length
+      + days.filter((d) => d.factor === 0.5).length * 0.5;
     const deductions = Math.round(perDay * deductionDays);
     const paidDays = Math.round((workingDays - deductionDays) * 100) / 100;
     const advance = await advanceFor(db, employeeId, month, year);
@@ -1326,13 +1348,28 @@ async function monthDayBreakdown(db: D1Database, employee: Record<string, unknow
   const overrideByDay = new Map(overrideRows.results.map((o) => [o.day, o]));
   const joining = text(employee.joining_date);
 
+  // Every break of the month in one read, rather than one read per day.
+  const breakRows = await db.prepare(
+    `SELECT b.attendance_id, b.break_start, b.break_end FROM attendance_breaks b
+     JOIN attendance a ON a.id = b.attendance_id
+     WHERE a.employee_id = ? AND a.attendance_date BETWEEN ? AND ?`,
+  ).bind(employeeId, first, last).all<{ attendance_id: number; break_start: string; break_end: string | null }>();
+  const breakHoursById = new Map<number, number>();
+  for (const b of breakRows.results) {
+    if (!b.break_end) continue;
+    breakHoursById.set(b.attendance_id, (breakHoursById.get(b.attendance_id) ?? 0) + hoursBetween(b.break_start, b.break_end));
+  }
+  const today = dateOnly();
+
   // Worked hours for a day = (out - in) - all breaks, falling back to stored total_hours.
   async function workedHoursFor(att: Record<string, unknown> | undefined) {
     if (!att) return 0;
     const ci = text(att.check_in);
     const co = text(att.check_out);
     if (!ci || !co) return Number(att.total_hours) || 0;
-    const breakH = await breakHoursFor(db, att as Record<string, string>);
+    const breakH = breakHoursById.has(Number(att.id))
+      ? breakHoursById.get(Number(att.id)) ?? 0
+      : (att.break_start && att.break_end ? hoursBetween(String(att.break_start), String(att.break_end)) : 0);
     return Math.max(0, hoursBetween(ci, co) - breakH);
   }
 
@@ -1377,15 +1414,27 @@ async function monthDayBreakdown(db: D1Database, employee: Record<string, unknow
       out.push({ ...base, status: "Leave", factor: 1, note: "Did not check out — counted as leave" });
       continue;
     }
-    // 6. Attendance-based.
+    // 6. Days still to come, and today until it is finished, cost nothing yet.
+    if (day > today) {
+      out.push({ ...base, status: "Upcoming", factor: 0 });
+      continue;
+    }
+    if (day === today && (!att?.check_in || !att?.check_out)) {
+      out.push({ ...base, status: att?.check_in ? "Working" : "Today", factor: 0 });
+      continue;
+    }
+    // 7. Attendance: no check-in is a leave; otherwise the hours decide —
+    // full day at the full-day hours, half day at the half-day hours, and
+    // anything shorter is a leave.
+    const worked = `${Math.floor(hours)}h ${Math.round((hours % 1) * 60)}m`;
     if (!att?.check_in) {
-      out.push({ ...base, status: "No check-in", factor: 0.5, note: "Treated as half day" });
+      out.push({ ...base, status: "Leave", factor: 1, note: "No check-in" });
     } else if (hours >= fullHours) {
-      out.push({ ...base, status: "Present", factor: 0 });
+      out.push({ ...base, status: String(att.status) === "Late" ? "Late" : "Present", factor: 0, note: `Worked ${worked}` });
     } else if (hours >= halfHours) {
-      out.push({ ...base, status: "Half day", factor: 0.5, note: `Worked ${hours.toFixed(2)}h of ${fullHours}h` });
+      out.push({ ...base, status: "Half day", factor: 0.5, note: `Worked ${worked} — needs ${fullHours}h for a full day` });
     } else {
-      out.push({ ...base, status: "Absent", factor: 1, note: `Worked only ${hours.toFixed(2)}h` });
+      out.push({ ...base, status: "Leave", factor: 1, note: `Worked ${worked} — needs ${halfHours}h for a half day` });
     }
   }
   return out;
